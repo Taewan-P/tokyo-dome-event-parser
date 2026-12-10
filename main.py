@@ -12,14 +12,15 @@ import re
 import subprocess
 import sys
 import unicodedata
-from datetime import datetime
+from datetime import date, datetime
 from typing import TypedDict
+from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
 
 # Constants
-SCHEDULE_URL = "https://www.tokyo-dome.co.jp/en/dome/event/schedule.html"
+SCHEDULE_URL = "https://www.tokyo-dome.co.jp/en/dome/event"
 D1_DATABASE_NAME = "tokyo-dome-events"
 EVENT_NAME_SIMILARITY_THRESHOLD = 0.80
 
@@ -83,8 +84,8 @@ def prefer_event_name(current: Event, candidate: Event) -> Event:
     return current
 
 
-def fetch_schedule_html() -> str:
-    """Fetch the raw HTML from Tokyo Dome schedule page.
+def fetch_schedule_html(year: int, month: int) -> str:
+    """Fetch the official schedule page for one month.
 
     Returns:
         Raw HTML content of the schedule page.
@@ -96,7 +97,9 @@ def fetch_schedule_html() -> str:
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
     }
-    response = requests.get(SCHEDULE_URL, headers=headers, timeout=30)
+    response = requests.get(
+        SCHEDULE_URL, params={"date": f"{year}-{month:02d}"}, headers=headers, timeout=30
+    )
     response.raise_for_status()
     return response.text
 
@@ -106,7 +109,7 @@ def extract_start_time(text: str) -> str | None:
 
     Handles various formats:
     - 開演 HH:MM (Japanese: performance start)
-    - Starts HH:MM
+    - Starts HH:MM or Show starts at HH:MM
     - Start time HH:MM
     - start HH:MM
     - 開始 HH:MM
@@ -123,7 +126,7 @@ def extract_start_time(text: str) -> str | None:
         r"開演\s*(\d{1,2}:\d{2})",  # Japanese: 開演 17:00
         r"開始\s*(\d{1,2}:\d{2})",  # Japanese: 開始 17:00
         r"[Ss]tarts?\s+time\s+(\d{1,2}:\d{2})",  # English: Start time 17:00
-        r"[Ss]tarts?\s*(\d{1,2}:\d{2})",  # English: Starts 17:00 or start 17:00
+        r"[Ss]tarts?\s*(?:at\s+)?(\d{1,2}:\d{2})",  # English: Starts 17:00 or starts at 17:00
         r"／開演\s*(\d{1,2}:\d{2})",  # With separator: ／開演 17:00
     ]
 
@@ -138,136 +141,31 @@ def extract_start_time(text: str) -> str | None:
     return None
 
 
-def extract_event_name(cell: BeautifulSoup) -> str | None:
-    """Extract event name from a table cell.
-
-    Args:
-        cell: BeautifulSoup element containing event information.
-
-    Returns:
-        Event name extracted from link text or cell content.
-    """
-    # Try to find the event name in a link first
-    link = cell.find("a")
-    if link:
-        return link.get_text(strip=True)
-
-    # Fall back to cell text, removing time information
-    text = cell.get_text(strip=True)
-    # Remove common prefixes like コンサート, 野球, etc.
-    prefixes = ["コンサート", "スポーツ", "その他", "野球"]
-    for prefix in prefixes:
-        if text.startswith(prefix):
-            text = text[len(prefix) :].strip()
-            break
-
-    return text if text else None
-
-
-MONTH_NAMES = [
-    "January", "February", "March", "April", "May", "June",
-    "July", "August", "September", "October", "November", "December"
-]
-
-
-def find_month_table(soup: BeautifulSoup, year: int, month: int) -> BeautifulSoup | None:
-    """Find the table element for a specific month.
-
-    The page uses <p class="c-ttl-set-calender"> to mark each month section.
-    The text can be Japanese (e.g., "2025年12月") or English (e.g., "December 2025").
-
-    Args:
-        soup: BeautifulSoup parsed HTML.
-        year: Target year (e.g., 2025).
-        month: Target month (1-12).
-
-    Returns:
-        The table element for the specified month, or None if not found.
-    """
-    # Build patterns to match the month header
-    # Japanese format: 2025年12月 (with zero-padded month)
-    japanese_pattern = f"{year}年{month:02d}月"
-    # English format: December 2025
-    english_pattern = f"{MONTH_NAMES[month - 1]} {year}"
-
-    # Find all month header elements
-    month_headers = soup.find_all("p", class_="c-ttl-set-calender")
-
-    for header in month_headers:
-        # Get the raw HTML to check for Japanese text in comments
-        header_html = str(header)
-        header_text = header.get_text(strip=True)
-
-        # Check if this header matches our target month
-        if japanese_pattern in header_html or japanese_pattern in header_text or english_pattern in header_text:
-            # Find the next table after this header
-            table = header.find_next("table")
-            if table:
-                return table
-
-    return None
-
-
 def parse_events(html: str, year: int, month: int) -> list[Event]:
-    """Parse HTML and extract events for the specified month.
-
-    Args:
-        html: Raw HTML content of the schedule page.
-        year: Target year (e.g., 2025).
-        month: Target month (1-12).
-
-    Returns:
-        List of Event dictionaries for the specified month (fuzzy deduplicated).
-    """
+    """Parse one month of calendar rows and reject an unexpected schedule page."""
     soup = BeautifulSoup(html, "lxml")
+    days = soup.select("ul.m-link-event > li.m-link-event__item")
+    if not days:
+        raise ValueError(f"No Tokyo Dome calendar rows for {year}-{month:02d}")
+
     events: list[Event] = []
+    for row in days:
+        date_text = row.select_one(".m-link-event__dateText")
+        day_label = date_text.get_text(strip=True) if date_text is not None else ""
+        match = re.match(r"(\d{1,2})月(\d{1,2})日", day_label)
+        if not match or int(match[1]) != month:
+            raise ValueError(f"Unexpected calendar date {day_label!r} for {year}-{month:02d}")
+        event_date = date(year, month, int(match[2])).isoformat()
 
-    # Find the table for the target month
-    target_table = find_month_table(soup, year, month)
+        for card in row.select(".m-link-event__contentItem"):
+            title = card.select_one(".m-link-event__titleText")
+            name = title.get_text(" ", strip=True) if title is not None else ""
+            if not name:
+                raise ValueError(f"Missing Tokyo Dome event title for {event_date}")
 
-    if not target_table:
-        return []
-
-    # Parse table rows
-    rows = target_table.find_all("tr")
-    for row in rows:
-        cells = row.find_all(["td", "th"])
-        if len(cells) < 2:
-            continue
-
-        # First cell contains the date (e.g., "06 (土)")
-        date_cell = cells[0].get_text(strip=True)
-        date_match = re.match(r"(\d{1,2})", date_cell)
-        if not date_match:
-            continue
-
-        day = int(date_match.group(1))
-
-        # Second cell contains event information
-        event_cell = cells[1] if len(cells) > 1 else None
-        if not event_cell:
-            continue
-
-        cell_text = event_cell.get_text(strip=True)
-        if not cell_text:
-            continue
-
-        # Extract event name
-        event_name = extract_event_name(event_cell)
-        if not event_name:
-            continue
-
-        # Extract start time (default to "00:00" if not found)
-        start_time = extract_start_time(cell_text) or "00:00"
-
-        # Format date as YYYY-MM-DD
-        date_str = f"{year}-{month:02d}-{day:02d}"
-
-        events.append(Event(
-            date=date_str,
-            name=event_name,
-            start_time=start_time,
-        ))
+            time = card.select_one(".m-link-event__time")
+            start_time = extract_start_time(time.get_text(" ", strip=True)) if time is not None else None
+            events.append(Event(date=event_date, name=name, start_time=start_time or "00:00"))
 
     return deduplicate_events(events)
 
@@ -326,23 +224,13 @@ def deduplicate_events(events: list[Event]) -> list[Event]:
 
 
 def get_events() -> list[Event]:
-    """Fetch and parse events for the current month and next month.
-
-    Returns:
-        List of Event dictionaries for current and next month (deduplicated).
-    """
-    now = datetime.now()
-    html = fetch_schedule_html()
-
-    # Parse current month
-    events = parse_events(html, now.year, now.month)
-
-    # Parse next month
-    next_year, next_month = get_next_month(now.year, now.month)
-    events.extend(parse_events(html, next_year, next_month))
-
-    # Deduplicate across both months
-    return deduplicate_events(events)
+    """Fetch and parse this month's and next month's events in Tokyo time."""
+    now = datetime.now(ZoneInfo("Asia/Tokyo"))
+    months = ((now.year, now.month), get_next_month(now.year, now.month))
+    events: list[Event] = []
+    for year, month in months:
+        events.extend(parse_events(fetch_schedule_html(year, month), year, month))
+    return events
 
 
 def escape_sql_string(value: str) -> str:
